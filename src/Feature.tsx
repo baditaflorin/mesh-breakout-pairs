@@ -9,7 +9,7 @@ import {
   type MeshConfig,
   type YRoom,
 } from "@baditaflorin/mesh-common";
-import { usePairing } from "../../mesh-common/src/multiplayer/usePairing";
+import { nextRounds, pairsLeft, type Round } from "./rounds";
 
 const DEFAULT_DURATION_MS = 5 * 60_000;
 const FACILITATOR_TTL_MS = 90_000;
@@ -26,6 +26,43 @@ function peerLabel(peerId: string, nameOf: (peerId: string) => string | undefine
   return nameOf(peerId) || `Guest ${peerId.slice(0, 5)}`;
 }
 
+/** The rounds of this room, and who is behind each phone: a phone that reloads is the same person. */
+function useRounds(room: YRoom | null, present: string[]) {
+  const [, redraw] = useState(0);
+  const rounds = room?.doc.getArray<Round>("mesh-breakout-pairs:rounds");
+  const people = room?.doc.getMap<string>("mesh-breakout-pairs:people");
+
+  useEffect(() => {
+    if (!room || !rounds || !people) return;
+    const changed = () => redraw((n) => n + 1);
+    rounds.observe(changed);
+    people.observe(changed);
+    people.set(room.peerId, room.deviceId ?? room.peerId);
+    return () => {
+      rounds.unobserve(changed);
+      people.unobserve(changed);
+    };
+  }, [room, rounds, people]);
+
+  const personOf = (peerId: string) => people?.get(peerId) ?? peerId;
+  const peerOf = new Map<string, string>();
+  people?.forEach((person, peerId) => peerOf.set(person, peerId));
+  present.forEach((peerId) => peerOf.set(personOf(peerId), peerId));
+  const list = rounds?.toArray() ?? [];
+  const here = present.map(personOf);
+  return {
+    list,
+    here,
+    me: room ? personOf(room.peerId) : "",
+    peerOf: (person: string) => peerOf.get(person) ?? person,
+    next: () => {
+      const good = nextRounds(here, list);
+      const round = good[Math.floor(Math.random() * good.length)];
+      if (round) rounds?.push([round]);
+    },
+  };
+}
+
 export function Feature({ room, roomId = "default", config }: Props) {
   const namedPeer = useNamedPeer(config, room);
   const roster = useRoster(room);
@@ -33,24 +70,25 @@ export function Feature({ room, roomId = "default", config }: Props) {
   const [durationMs, setDurationMs] = useState(DEFAULT_DURATION_MS);
   const facilitator = useExpiringClaim(room, "mesh-breakout-pairs:facilitator", FACILITATOR_TTL_MS);
   const timer = useSharedTimer(room, "mesh-breakout-pairs:timer", { durationMs, clock });
-  const pairing = usePairing(room, clock, { roundMs: durationMs });
+  const rounds = useRounds(room, roster.present);
 
   useEffect(() => () => clock.destroy(), [clock]);
 
   const isFacilitator = facilitator.isMine;
   const active = timer.state === "running";
   const canStart = Boolean(room && isFacilitator && roster.present.length >= 2);
-  const names = (ids: [string] | [string, string]) =>
-    ids.map((id) => peerLabel(id, namedPeer.nameOf));
+  const nameOf = (person: string) => peerLabel(rounds.peerOf(person), namedPeer.nameOf);
+
+  const round = rounds.list[rounds.list.length - 1];
+  const myPair = round?.pairs.find((pair) => pair.includes(rounds.me));
+  const partner = myPair?.find((person) => person !== rounds.me);
+  const left = pairsLeft(rounds.here, rounds.list);
+  const leftBefore = pairsLeft(rounds.here, rounds.list.slice(0, -1));
 
   const start = () => {
     if (!canStart) return;
-    timer.start(durationMs);
-  };
-
-  const rotate = () => {
-    if (!isFacilitator || !room) return;
-    pairing.shuffle();
+    facilitator.refresh();
+    rounds.next();
     timer.start(durationMs);
   };
 
@@ -65,7 +103,11 @@ export function Feature({ room, roomId = "default", config }: Props) {
         </p>
         <span className={`presence ${room ? "is-live" : ""}`}>
           <span aria-hidden="true" />{" "}
-          {room ? `${Math.max(1, roster.present.length)} people in this room` : "Joining room…"}
+          {!room
+            ? "Joining room…"
+            : roster.present.length > 1
+              ? `${roster.present.length} people in this room`
+              : "1 person in this room"}
         </span>
       </section>
 
@@ -108,15 +150,9 @@ export function Feature({ room, roomId = "default", config }: Props) {
                 </select>
               </label>
               <div className="control-row">
-                {active ? (
-                  <button className="primary" type="button" onClick={rotate}>
-                    Rotate pairs now
-                  </button>
-                ) : (
-                  <button className="primary" type="button" onClick={start} disabled={!canStart}>
-                    Start breakouts
-                  </button>
-                )}
+                <button className="primary" type="button" onClick={start} disabled={!canStart}>
+                  {timer.state === "idle" ? "Start breakouts" : "Rotate pairs now"}
+                </button>
                 {timer.state === "running" && (
                   <button type="button" onClick={timer.pause}>
                     Pause
@@ -158,32 +194,51 @@ export function Feature({ room, roomId = "default", config }: Props) {
       <section className="card pairs-card" aria-labelledby="pairs-title">
         <div className="pairs-heading">
           <div>
-            <p className="eyebrow">Round {Math.max(1, pairing.round + 1)}</p>
+            <p className="eyebrow">Round {Math.max(1, rounds.list.length)}</p>
             <h2 id="pairs-title">Your conversation map</h2>
           </div>
-          {pairing.myPartnerId && (
+          {round && (
             <span className="partner-pill">
-              Meet {peerLabel(pairing.myPartnerId, namedPeer.nameOf)}
+              {partner
+                ? `Meet ${nameOf(partner)}`
+                : round.rest === rounds.me
+                  ? "You have a break"
+                  : "You join in the next round"}
             </span>
           )}
         </div>
-        {pairing.pairings.length === 0 ? (
-          <p className="empty">Invite at least one other person to create pairs.</p>
+        {!round ? (
+          <p className="empty">
+            {rounds.here.length < 2
+              ? "Invite at least one other person to create pairs."
+              : "The pairs appear here when the facilitator starts."}
+          </p>
         ) : (
-          <ol className="pair-list">
-            {pairing.pairings.map((pair, index) => (
-              <li
-                className={pair.includes(room?.peerId ?? "") ? "is-mine" : ""}
-                key={pair.join("-")}
-              >
-                <span>#{index + 1}</span>
-                <strong>{names(pair).join(pair.length === 2 ? "  +  " : " · ")}</strong>
-                <small>
-                  {pair.length === 2 ? "Find each other" : "Triad host / floating guest"}
-                </small>
-              </li>
-            ))}
-          </ol>
+          <>
+            <ol className="pair-list">
+              {round.pairs.map((pair, index) => (
+                <li className={pair === myPair ? "is-mine" : ""} key={pair.join("-")}>
+                  <span>#{index + 1}</span>
+                  <strong>{pair.map(nameOf).join("  +  ")}</strong>
+                  <small>Find each other</small>
+                </li>
+              ))}
+              {round.rest && (
+                <li className={round.rest === rounds.me ? "is-mine" : ""}>
+                  <span>—</span>
+                  <strong>{nameOf(round.rest)}</strong>
+                  <small>Has a break this round</small>
+                </li>
+              )}
+            </ol>
+            <p className="muted" aria-live="polite">
+              {left > 0
+                ? `${left} ${left === 1 ? "pair has" : "pairs have"} not met yet.`
+                : leftBefore > 0
+                  ? "With this round everybody has met everybody. The next round begins again."
+                  : "Everybody has met everybody, so the pairs have begun again."}
+            </p>
+          </>
         )}
       </section>
 
@@ -201,8 +256,9 @@ export function Feature({ room, roomId = "default", config }: Props) {
         />
       </section>
       <p className="security-note">
-        Pairings are deterministic from the shared roster and fair room randomness. The desk is a
-        coordination tool, not an access-control boundary.
+        The room remembers who has met whom as long as one phone stays in it, and nobody meets the
+        same person twice before everybody has met everybody. If people come or go, a pair can
+        repeat sooner. The desk is a coordination tool, not an access-control boundary.
       </p>
     </main>
   );
