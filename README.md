@@ -26,7 +26,7 @@
 
 `mesh-breakout-pairs` turns one shared room into a lightweight facilitator desk: claim the desk, choose a conversation length, start a shared clock, and rotate fair two-person pairings when the round ends. It is designed for workshops, classes, standups, and dinner-table conversations where formal video-conference breakout rooms are overkill.
 
-Pairings are derived locally from the shared roster and mesh-common's fair room randomness. The timer stores only lifecycle timestamps, so all peers see the same countdown without per-second network writes.
+The room remembers every round, so nobody meets the same person twice before everybody has met everybody: with six people that takes five rounds, with an odd number one person has a break each round. Then the pairs begin again, and the page says so. When people come or go in between, the page repeats as few pairs as possible. The memory lasts as long as one phone stays in the room. The timer stores only lifecycle timestamps, so all peers see the same countdown without per-second network writes.
 
 ## Use it
 
